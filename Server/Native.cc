@@ -363,8 +363,15 @@ uWS::App Server::server = uWS::App()
     send_json(res, 200, Server::live_catalog_json());
 })
 .get("/api/feedback", [](auto *res, auto *req) {
-    std::string before = query_str(req->getQuery("before"));
-    send_json(res, 200, FeedbackStore::page_json((uint32_t) std::strtoul(before.c_str(), nullptr, 10)));
+    const auto read_unsigned = [req](const char* name) -> uint32_t {
+        const auto value = query_str(req->getQuery(name));
+        if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+            return 0;
+        return static_cast<uint32_t>(std::min(std::strtoull(value.c_str(), nullptr, 10), 4294967295ull));
+    };
+    send_json(res, 200, FeedbackStore::page_json(
+        read_unsigned("before"), read_unsigned("archivePage"),
+        read_unsigned("archiveSize"), read_unsigned("archiveAnchor")));
 })
 .options("/api/feedback", [](auto *res, auto * /*req*/) {
     res->writeStatus("204 No Content");
@@ -411,30 +418,41 @@ uWS::App Server::server = uWS::App()
         }
         if (action != "auth" && !session_key.empty()) key = session_key;
         if ((action == "auth" || session_key.empty()) &&
-            action != "guest_post" && action != "private_send" && action != "private_chat" &&
+            action != "guest_post" && action != "guest_supplement" &&
+            action != "private_send" && action != "private_chat" &&
             !FeedbackStore::operator_attempt_allowed(source)) {
             send_json(res, 429, "{\"ok\":false,\"msg\":\"验证操作过于频繁，请一分钟后再试\"}");
             return;
         }
         if (action == "private_send") {
             const std::string thread = json_raw_field(j, "thread");
-            if (thread.empty()) {
+            const std::string owner = json_raw_field(j, "ownerToken");
+            if (thread.empty() && owner.empty()) {
                 send_json(res, 200, "{\"ok\":false,\"msg\":\"请刷新留言板，再从「与 aqa 私聊」发送消息。\"}");
                 return;
             }
             send_json(res, 200, FeedbackStore::post_private_json(
                 json_raw_field(j, "name"), json_raw_field(j, "text"), source,
-                thread));
+                thread, owner));
             return;
         }
         if (action == "private_chat" || action == "private_admin_chat") {
             send_json(res, 200, FeedbackStore::private_chat_json(json_raw_field(j, "thread"),
-                (uint32_t) json_int(j, "before", 0), key, action == "private_admin_chat"));
+                (uint32_t) json_int(j, "before", 0), key, action == "private_admin_chat",
+                json_raw_field(j, "ownerToken")));
+            return;
+        }
+        if (action == "private_post_thread") {
+            const auto id = json_int(j, "id", 0);
+            send_json(res, 200, FeedbackStore::private_post_thread_json(
+                id > 0 ? static_cast<uint32_t>(id) : 0, key));
             return;
         }
         if (action == "private_reply") {
+            const auto id = json_int(j, "id", 0);
             send_json(res, 200, FeedbackStore::reply_private_json(
-                json_raw_field(j, "thread"), json_raw_field(j, "text"), key));
+                json_raw_field(j, "thread"), json_raw_field(j, "text"), key,
+                id > 0 ? static_cast<uint32_t>(id) : 0));
             return;
         }
         if (action == "private_inbox") {
@@ -442,11 +460,20 @@ uWS::App Server::server = uWS::App()
                 key, (uint32_t) json_int(j, "before", 0)));
             return;
         }
+        if (action == "guest_supplement") {
+            const auto id = json_int(j, "id", 0);
+            const auto result = id <= 0 ? kFeedbackInvalid : FeedbackStore::supplement(
+                {}, static_cast<uint32_t>(id), json_raw_field(j, "text"),
+                json_raw_field(j, "ownerToken"), source);
+            send_json(res, 200, "{\"ok\":" + std::string(result == 0 ? "true" : "false")
+                + ",\"result\":" + std::to_string(result) + "}");
+            return;
+        }
         if (action == "guest_post") {
             uint32_t id = 0;
             std::string display = json_raw_field(j, "name");
             if (display.size() > 200 || display.find_first_of("\r\n") != std::string::npos) display.clear();
-            auto result = FeedbackStore::post((display.empty() ? "游客" : display + "（游戏昵称）") + "-" + std::to_string(std::hash<std::string>{}(ClientAddress::quota_key(source))), json_raw_field(j, "text"), id, source);
+            auto result = FeedbackStore::post((display.empty() ? "游客" : display + "（游戏昵称）") + "-" + std::to_string(std::hash<std::string>{}(ClientAddress::quota_key(source))), json_raw_field(j, "text"), id, source, json_raw_field(j, "ownerToken"));
             send_json(res, 200, "{\"ok\":" + std::string(result == 0 ? "true" : "false") + ",\"result\":" + std::to_string(result) + "}");
             return;
         }
@@ -465,6 +492,19 @@ uWS::App Server::server = uWS::App()
         }
         if (action == "delete") {
             send_json(res, 200, FeedbackStore::delete_json((uint32_t) json_int(j, "id", 0), key));
+            return;
+        }
+        if (action == "ban") {
+            send_json(res, 200, FeedbackStore::ban_json((uint32_t) json_int(j, "id", 0),
+                json_int(j, "purge", 0) != 0, key));
+            return;
+        }
+        if (action == "unban") {
+            send_json(res, 200, FeedbackStore::unban_json(json_raw_field(j, "source"), key));
+            return;
+        }
+        if (action == "ban_list") {
+            send_json(res, 200, FeedbackStore::ban_list_json(key));
             return;
         }
         if (action != "set_handled") {

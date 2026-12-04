@@ -33,6 +33,7 @@ set(SOURCES
     Codex.cc
     DevCheats.cc
     FeedbackStore.cc
+    FeedbackSha256.cc
     Game.cc
     LeaderboardStore.cc
     Main.cc
