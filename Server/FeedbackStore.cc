@@ -1,10 +1,12 @@
 #include <Server/FeedbackStore.hh>
+#include <Server/FeedbackSha256.hh>
 #include <Server/NodeFs.hh>
 #include <Helpers/UTF8.hh>
 #include <Shared/Binary.hh>
 #include <Shared/ClientAddress.hh>
 
 #include <algorithm>
+#include <vector>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +35,9 @@ struct Entry {
     uint8_t resolved = 0; // author marked issue as fixed
     std::string reply;
     uint64_t reply_timestamp = 0;
+    struct Supplement { uint64_t timestamp; std::string text; };
+    std::vector<Supplement> supplements;
+    std::string browser_owner;
     std::string thread_token;
     bool from_aqa = false;
 };
@@ -59,8 +64,16 @@ bool writable = true;
 constexpr char file[] = "feedback.dat";
 constexpr char backup[] = "feedback.dat.bak";
 constexpr char salt_file[] = "feedback-salt.dat";
-constexpr size_t max_entries = 5000;
+constexpr size_t max_entries = 5000, max_supplements = 12;
 constexpr uint64_t minute = 60000, day = 24 * 60 * minute;
+// Same wire value space as FeedbackResultCode; appended after kFeedbackNotFound.
+constexpr uint8_t kFeedbackBanned = 10;
+constexpr uint8_t kFeedbackDailyQuota = 11;
+constexpr uint64_t post_interval = 10000;
+constexpr char bans_file[] = "feedback-bans.dat";
+struct Ban { uint64_t timestamp = 0; uint32_t post = 0; std::string note; };
+// Keyed by the salted source hash, so the ban list never holds an address either.
+std::unordered_map<uint64_t, Ban> bans;
 #ifdef ASHFLOR_FEEDBACK_TEST
 uint64_t test_time = 1792800000000ull;
 #endif
@@ -186,6 +199,17 @@ bool parse_line(std::string const &line, Entry &e, uint32_t previous, bool allow
                 e.reply_timestamp = std::stoull(value);
             } catch (...) { return false; }
             if (!e.reply_timestamp || e.reply_timestamp > 8640000000000000ull) return false;
+        } else if (!allow_chat && tag.starts_with("browser_owner:")) {
+            if (!e.browser_owner.empty() || !valid_hex(std::string_view(tag).substr(14), 64))
+                return false;
+            e.browser_owner = tag.substr(14);
+        } else if (!allow_chat && tag == "supplement:") {
+            Entry::Supplement extra{};
+            if (e.supplements.size() >= max_supplements ||
+                !(in >> extra.timestamp >> std::quoted(extra.text)) ||
+                !extra.timestamp || extra.timestamp > 8640000000000000ull ||
+                canonical(extra.text).empty()) return false;
+            e.supplements.push_back(std::move(extra));
         } else if (allow_chat && tag.starts_with("chat:")) {
             if (!e.thread_token.empty() || !valid_hex(std::string_view(tag).substr(5), thread_token_size))
                 return false;
@@ -224,9 +248,10 @@ bool parse(std::string const &raw, std::deque<Entry> &out, bool strict = false) 
         if (!valid && quoted_record_open(line)) {
             auto const next_line = in.tellg();
             std::string record = line, continuation;
-            while (record.size() <= 4096 && std::getline(in, continuation)) {
+            constexpr size_t maxRecordBytes = 4096 + max_supplements * 2000;
+            while (record.size() <= maxRecordBytes && std::getline(in, continuation)) {
                 if (!continuation.empty() && continuation.back() == '\r') continuation.pop_back();
-                if (record.size() + 1 + continuation.size() > 4096) break;
+                if (record.size() + 1 + continuation.size() > maxRecordBytes) break;
                 record += '\n';
                 record += continuation;
                 if (!quoted_record_open(record)) {
@@ -261,6 +286,9 @@ std::string serialize(std::deque<Entry> const &rows = entries) {
             << " fix:" << (unsigned) e.resolved;
         if (!e.reply.empty()) out << " reply: " << std::quoted(e.reply);
         if (e.reply_timestamp) out << " reply_at:" << e.reply_timestamp;
+        if (!e.browser_owner.empty()) out << " browser_owner:" << e.browser_owner;
+        for (auto const &extra : e.supplements)
+            out << " supplement: " << extra.timestamp << ' ' << std::quoted(extra.text);
         if (!e.thread_token.empty()) out << " chat:" << e.thread_token;
         if (e.from_aqa) out << " aqa:1";
         out << '\n';
@@ -349,6 +377,19 @@ bool save_operator_sessions() {
     return write_atomic(operator_session_file, out.str());
 }
 
+// A post's owner credential and its private chat credential have separate scopes.
+std::string browser_chat_token(std::string const &owner) {
+    if (!valid_hex(owner, 64)) return {};
+    return flix::crypto::sha256Hex("feedback-browser-chat-id:" + owner).substr(0, thread_id_size)
+        + flix::crypto::sha256Hex("feedback-browser-chat-secret:" + owner);
+}
+
+const Entry *public_post(uint32_t id) {
+    const auto found = std::find_if(entries.begin(), entries.end(),
+        [id](auto const &entry) { return entry.id == id; });
+    return found == entries.end() ? nullptr : &*found;
+}
+
 const Entry* latest_in_thread(std::string_view id) {
     for (auto i = private_entries.rbegin(); i != private_entries.rend(); ++i)
         if (thread_id(i->thread_token) == id) return &*i;
@@ -380,7 +421,39 @@ std::string append_private(Entry entry) {
     }
     const Entry &saved = private_entries.back();
     return "{\"ok\":true,\"timestamp\":" + std::to_string(saved.timestamp) +
-        ",\"message\":" + private_message_json(saved, saved.author) + '}';
+        ",\"message\":" + private_message_json(saved, saved.from_aqa ? "aqa" : saved.author) + '}';
+}
+}
+
+namespace {
+bool banned(uint64_t network) { return network != 0 && bans.count(network) != 0; }
+
+std::string clip_note(std::string text) {
+    for (char &c : text) if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+    if (text.size() <= 150) return text;
+    size_t end = 150;
+    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) --end;
+    return text.substr(0, end);
+}
+
+void load_bans() {
+    bans.clear();
+    std::istringstream in(read_file(bans_file));
+    std::string line;
+    while (std::getline(in, line)) {
+        std::istringstream row(line);
+        uint64_t network = 0;
+        Ban ban;
+        if (row >> network >> ban.timestamp >> ban.post >> std::quoted(ban.note) && network)
+            bans[network] = std::move(ban);
+    }
+}
+
+bool save_bans() {
+    std::ostringstream out;
+    for (auto const &[network, ban] : bans)
+        out << network << ' ' << ban.timestamp << ' ' << ban.post << ' ' << std::quoted(ban.note) << '\n';
+    return write_atomic(bans_file, out.str());
 }
 }
 
@@ -406,6 +479,7 @@ void FeedbackStore::load() {
         }
     }
     load_private();
+    load_bans();
     entries.clear(); attempts.clear(); global_attempts.clear(); next_id = 1;
     last_saved.clear(); writable = true; last_snapshot_hour = UINT64_MAX;
     std::string primary = read_file(file), recovery = read_file(backup);
@@ -445,14 +519,16 @@ void FeedbackStore::load() {
 }
 
 uint8_t FeedbackStore::post(std::string const &author, std::string const &text, uint32_t &id,
-                            std::string const &source) {
+                            std::string const &source, std::string const &browserOwner) {
     id = 0;
+    if (!browserOwner.empty() && !valid_hex(browserOwner, 64)) return kFeedbackInvalid;
     if (author.empty()) return kFeedbackNeedAccount;
     if (!writable || next_id == 0) return kFeedbackStorageError;
+    if (banned(source_key(source))) return kFeedbackBanned;
     uint64_t now = now_ms();
     while (!global_attempts.empty() && now >= global_attempts.front() && now - global_attempts.front() >= 1000)
         global_attempts.pop_front();
-    if (global_attempts.size() >= 20) return kFeedbackBusy;
+    if (global_attempts.size() >= 200) return kFeedbackBusy;
     global_attempts.push_back(now);
     if (attempts.size() > 8192) {
         for (auto it = attempts.begin(); it != attempts.end();)
@@ -462,13 +538,15 @@ uint8_t FeedbackStore::post(std::string const &author, std::string const &text, 
     std::string account = account_key(author), ip = "ip:" + std::to_string(source_key(source));
     for (auto const &key : { "user:" + account, ip }) {
         auto found = attempts.find(key);
-        if (found != attempts.end() && (now < found->second || now - found->second < 2000)) return kFeedbackTooFast;
+        if (found != attempts.end() && (now < found->second || now - found->second < post_interval)) return kFeedbackTooFast;
     }
     attempts["user:" + account] = attempts[ip] = now;
     std::string normalized = canonical(text);
     if (normalized.empty()) return kFeedbackInvalid;
     uint64_t network = source_key(source);
-    uint32_t user10 = 0, user24 = 0, ip10 = 0, ip24 = 0, all1 = 0, all60 = 0, all24 = 0, duplicates = 0;
+    // The page promises daily limits that reset at midnight Beijing time (UTC+8).
+    const uint64_t today_start = (now + 8 * 60 * minute) / day * day - 8 * 60 * minute;
+    uint32_t user10 = 0, user_today = 0, ip10 = 0, ip_today = 0, all1 = 0, all60 = 0, all24 = 0, duplicates = 0;
     for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
         bool same_user = account_key(it->author) == account, same_ip = it->source != 0 && it->source == network;
         uint64_t age = now >= it->timestamp ? now - it->timestamp : 0;
@@ -477,17 +555,20 @@ uint8_t FeedbackStore::post(std::string const &author, std::string const &text, 
         ++all24;
         if (age < minute) ++all1;
         if (age < 60 * minute) ++all60;
-        if (same_user) { ++user24; if (age < 10 * minute) ++user10; }
-        if (same_ip) { ++ip24; if (age < 10 * minute) ++ip10; }
+        const bool today = it->timestamp >= today_start;
+        if (same_user) { if (today) ++user_today; if (age < 10 * minute) ++user10; }
+        if (same_ip) { if (today) ++ip_today; if (age < 10 * minute) ++ip10; }
         if (canonical(it->text) == normalized) {
             if (same_user || same_ip) return kFeedbackDuplicate;
             ++duplicates;
         }
     }
     if (duplicates >= 5) return kFeedbackDuplicate;
-    if (user10 >= 5 || user24 >= 15 || ip10 >= 20 || ip24 >= 80) return kFeedbackQuota;
-    if (all1 >= 15 || all60 >= 150 || all24 >= 500) return kFeedbackBusy;
+    if (user_today >= 50 || ip_today >= 100) return kFeedbackDailyQuota;
+    if (user10 >= 10 || ip10 >= 12) return kFeedbackQuota;
+    if (all1 >= 200 || all60 >= 3000 || all24 >= 20000) return kFeedbackBusy;
     entries.push_back({next_id, now, author, text, network});
+    entries.back().browser_owner = browserOwner;
     bool removed = entries.size() > max_entries;
     Entry oldest;
     if (removed) { oldest = std::move(entries.front()); entries.pop_front(); }
@@ -503,23 +584,51 @@ uint8_t FeedbackStore::post(std::string const &author, std::string const &text, 
     return kFeedbackPosted;
 }
 
-std::string FeedbackStore::page_json(uint32_t before) {
+std::string FeedbackStore::page_json(uint32_t before, uint32_t archive_page,
+                                     uint32_t archive_size, uint32_t anchor) {
+    auto cursor = entries.cend();
+    uint32_t total = 0;
+    if (archive_size) {
+        archive_size = std::min(archive_size, 30u);
+        if (!anchor && !entries.empty()) anchor = entries.back().id;
+        cursor = std::upper_bound(entries.cbegin(), entries.cend(), anchor,
+                                  [](uint32_t id, const auto& entry) { return id < entry.id; });
+        total = static_cast<uint32_t>(cursor - entries.cbegin());
+        const uint32_t last_page = total ? (total - 1) / archive_size : 0;
+        archive_page = std::min(archive_page, last_page);
+        cursor -= archive_page * archive_size;
+    }
     // Always serve the in-memory board for reads. Posts still require writable.
     std::string out = "{\"ok\":true,\"entries\":[";
     uint32_t n = 0, last = 0; bool more = false;
-    for (auto i = entries.rbegin(); i != entries.rend(); ++i) {
-        if (before && i->id >= before) continue;
-        if (n == 30) { more = true; break; }
+    for (auto i = std::make_reverse_iterator(cursor); i != entries.crend(); ++i) {
+        if (!archive_size && before && i->id >= before) continue;
+        if (n == (archive_size ? archive_size : 30u)) { more = true; break; }
         if (n++) out += ',';
         out += "{\"id\":" + std::to_string(i->id) + ",\"timestamp\":" + std::to_string(i->timestamp)
             + ",\"author\":" + json_string(i->author) + ",\"text\":" + json_string(i->text)
             + ",\"handled\":" + (i->handled ? "1" : "0")
             + ",\"resolved\":" + (i->resolved ? "1" : "0")
             + ",\"reply\":" + json_string(i->reply)
-            + ",\"replyTimestamp\":" + std::to_string(i->reply_timestamp) + '}';
+            + ",\"replyTimestamp\":" + std::to_string(i->reply_timestamp);
+        out += ",\"supplements\":[";
+        bool first = true;
+        for (auto const &extra : i->supplements) {
+            if (!first) out += ',';
+            first = false;
+            out += "{\"timestamp\":" + std::to_string(extra.timestamp) +
+                   ",\"text\":" + json_string(extra.text) + '}';
+        }
+        out += "]}";
         last = i->id;
     }
-    return out + "],\"next_before\":" + std::to_string(more ? last : 0) + '}';
+    out += "],\"next_before\":" + std::to_string(more ? last : 0);
+    if (archive_size) {
+        out += ",\"archiveTotal\":" + std::to_string(total)
+            + ",\"archivePage\":" + std::to_string(archive_page)
+            + ",\"archiveAnchor\":" + std::to_string(anchor);
+    }
+    return out + '}';
 }
 
 std::string FeedbackStore::auth_json(std::string const &key) {
@@ -592,7 +701,11 @@ bool FeedbackStore::revoke_operator_session(std::string const &token) {
 }
 
 std::string FeedbackStore::post_private_json(std::string const &name, std::string const &text,
-                                              std::string const &source, std::string const &thread) {
+                                              std::string const &source, std::string const &legacy_thread,
+                                              std::string const &browser_owner) {
+    const std::string thread = browser_owner.empty() ? legacy_thread : browser_chat_token(browser_owner);
+    if (!browser_owner.empty() && thread.empty())
+        return "{\"ok\":false,\"msg\":\"无效的留言凭证\"}";
     if (!private_writable || !salt)
         return "{\"ok\":false,\"msg\":\"私信暂不可用\"}";
     if (canonical(text).empty())
@@ -605,6 +718,8 @@ std::string FeedbackStore::post_private_json(std::string const &name, std::strin
             return "{\"ok\":false,\"msg\":\"无效的私聊凭证\"}";
     }
     const uint64_t now = now_ms(), network = source_key(source);
+    if (banned(network))
+        return "{\"ok\":false,\"msg\":\"你已被禁止使用留言板\"}";
     unsigned recent = 0, global_recent = 0;
     for (auto it = private_entries.rbegin(); it != private_entries.rend(); ++it) {
         if (it->from_aqa) continue;
@@ -612,11 +727,11 @@ std::string FeedbackStore::post_private_json(std::string const &name, std::strin
         if (age >= day) continue;
         if (it->source == network) {
             ++recent;
-            if (age < 3000) return "{\"ok\":false,\"msg\":\"请三秒后再发私信\"}";
+            if (age < post_interval) return "{\"ok\":false,\"msg\":\"请十秒后再发私信\"}";
         }
         if (age < minute) ++global_recent;
     }
-    if (recent >= 50 || global_recent >= 35)
+    if (recent >= 30 || global_recent >= 35)
         return "{\"ok\":false,\"msg\":\"私信次数已达限额，请稍后再试\"}";
     const bool valid_name = name.size() <= 200 && name.find_first_of("\r\n\t") == std::string::npos
         && !canonical(name).empty();
@@ -648,10 +763,13 @@ std::string FeedbackStore::private_page_json(std::string const &key, uint32_t be
     return out + "],\"next_before\":" + std::to_string(next) + '}';
 }
 
-std::string FeedbackStore::private_chat_json(std::string const &thread, uint32_t before,
-                                              std::string const &key, bool operator_view) {
+std::string FeedbackStore::private_chat_json(std::string const &legacy_thread, uint32_t before,
+                                              std::string const &key, bool operator_view,
+                                              std::string const &browser_owner) {
     if (operator_view && !secret_matches(key, private_key))
         return "{\"ok\":false,\"msg\":\"收件箱密钥错误或未启用\"}";
+    const std::string thread = !operator_view && !browser_owner.empty()
+        ? browser_chat_token(browser_owner) : legacy_thread;
     if (!valid_hex(thread, operator_view ? thread_id_size : thread_token_size))
         return "{\"ok\":false,\"msg\":\"无效的私聊凭证\"}";
     const auto id = thread_id(thread);
@@ -664,24 +782,52 @@ std::string FeedbackStore::private_chat_json(std::string const &thread, uint32_t
         if (thread_id(i->thread_token) != id || (before && i->id >= before)) continue;
         if (count == 30) { next = last; break; }
         if (count++) out += ',';
-        out += private_message_json(*i, i->author);
+        out += private_message_json(*i, i->from_aqa ? "aqa" : i->author);
         last = i->id;
     }
     return out + "],\"next_before\":" + std::to_string(next) + '}';
 }
 
+std::string FeedbackStore::private_post_thread_json(uint32_t id, std::string const &key) {
+    if (!secret_matches(key, private_key))
+        return "{\"ok\":false,\"msg\":\"收件箱密钥错误或未启用\"}";
+    const Entry *post = public_post(id);
+    if (!post) return "{\"ok\":false,\"msg\":\"留言不存在\"}";
+    const std::string token = browser_chat_token(post->browser_owner);
+    if (token.empty()) return "{\"ok\":false,\"msg\":\"这条留言没有浏览器收件凭证，请作者先发私信。\"}";
+    const auto thread = thread_id(token);
+    if (const Entry *latest = latest_in_thread(thread);
+        latest && !secret_matches(token, latest->thread_token))
+        return "{\"ok\":false,\"msg\":\"无法确认留言收件人。\"}";
+    return "{\"ok\":true,\"thread\":" + json_string(std::string(thread))
+        + ",\"author\":" + json_string(post->author) + '}';
+}
+
 std::string FeedbackStore::reply_private_json(std::string const &thread, std::string const &text,
-                                              std::string const &key) {
+                                              std::string const &key, uint32_t post_id) {
     if (!secret_matches(key, private_key))
         return "{\"ok\":false,\"msg\":\"收件箱密钥错误或未启用\"}";
     if (!private_writable || !valid_hex(thread, thread_id_size))
         return "{\"ok\":false,\"msg\":\"会话不可用\"}";
     const Entry *latest = latest_in_thread(thread);
-    if (!latest) return "{\"ok\":false,\"msg\":\"会话不存在\"}";
+    std::string token;
+    std::string recipient = latest && latest->from_aqa ? latest->author : "aqa";
+    if (post_id) {
+        const Entry *post = public_post(post_id);
+        if (!post || (token = browser_chat_token(post->browser_owner)).empty() || thread_id(token) != thread
+            || (latest && !secret_matches(token, latest->thread_token)))
+            return "{\"ok\":false,\"msg\":\"无法确认留言收件人，请重新打开会话。\"}";
+        recipient = post->author;
+    } else if (latest) {
+        token = latest->thread_token;
+    } else {
+        return "{\"ok\":false,\"msg\":\"会话不存在\"}";
+    }
     if (canonical(text).empty())
         return "{\"ok\":false,\"msg\":\"请输入有效的回复（最多240字）\"}";
-    Entry reply{0, now_ms(), "aqa", text};
-    reply.thread_token = latest->thread_token;
+    // The inbox uses the stored recipient label when the browser has yet to reply.
+    Entry reply{0, now_ms(), std::move(recipient), text};
+    reply.thread_token = std::move(token);
     reply.from_aqa = true;
     return append_private(std::move(reply));
 }
@@ -751,6 +897,126 @@ std::string FeedbackStore::delete_json(uint32_t id, std::string const &key) {
     last_saved = std::move(data);
     snapshot(now_ms());
     return "{\"ok\":true}";
+}
+
+std::string FeedbackStore::ban_json(uint32_t id, bool purge, std::string const &key) {
+    if (!moderator_key_matches(key)) return "{\"ok\":false,\"msg\":\"密钥错误\"}";
+    if (!writable) return "{\"ok\":false,\"msg\":\"留言板不可写\"}";
+    auto it = std::find_if(entries.begin(), entries.end(), [id](auto const &e) { return e.id == id; });
+    if (it == entries.end()) return "{\"ok\":false,\"msg\":\"留言不存在\"}";
+    const uint64_t network = it->source;
+    if (network == 0)
+        return "{\"ok\":false,\"msg\":\"这条留言没有记录来源 IP，无法拉黑\"}";
+    const bool fresh = bans.count(network) == 0;
+    if (fresh) {
+        bans[network] = Ban{now_ms(), id, clip_note(it->text)};
+        if (!save_bans()) {
+            bans.erase(network);
+            return "{\"ok\":false,\"msg\":\"保存黑名单失败\"}";
+        }
+    }
+    std::string ids;
+    uint32_t removed = 0;
+    if (purge) {
+        auto previous = entries;
+        for (auto e = entries.begin(); e != entries.end();) {
+            if (e->source != network) { ++e; continue; }
+            if (removed++) ids += ',';
+            ids += std::to_string(e->id);
+            e = entries.erase(e);
+        }
+        if (removed) {
+            std::string data = serialize();
+            if (!write_atomic(backup, last_saved.empty() ? data : last_saved) || !write_atomic(file, data)) {
+                entries = std::move(previous);
+                return "{\"ok\":false,\"msg\":\"已拉黑，但删除留言时保存失败\"}";
+            }
+            last_saved = std::move(data);
+            snapshot(now_ms());
+        }
+    }
+    return "{\"ok\":true,\"fresh\":" + std::string(fresh ? "true" : "false") +
+        ",\"removed\":" + std::to_string(removed) + ",\"ids\":[" + ids + "]}";
+}
+
+std::string FeedbackStore::unban_json(std::string const &source, std::string const &key) {
+    if (!moderator_key_matches(key)) return "{\"ok\":false,\"msg\":\"密钥错误\"}";
+    const uint64_t network = std::strtoull(source.c_str(), nullptr, 10);
+    auto found = bans.find(network);
+    if (found == bans.end()) return "{\"ok\":false,\"msg\":\"不在黑名单里\"}";
+    Ban saved = std::move(found->second);
+    bans.erase(found);
+    if (!save_bans()) {
+        bans[network] = std::move(saved);
+        return "{\"ok\":false,\"msg\":\"保存黑名单失败\"}";
+    }
+    return "{\"ok\":true}";
+}
+
+std::string FeedbackStore::ban_list_json(std::string const &key) {
+    if (!moderator_key_matches(key)) return "{\"ok\":false,\"msg\":\"密钥错误\"}";
+    std::vector<std::pair<uint64_t, Ban const *>> rows;
+    for (auto const &[network, ban] : bans) rows.emplace_back(network, &ban);
+    std::sort(rows.begin(), rows.end(), [](auto const &a, auto const &b) {
+        return a.second->timestamp > b.second->timestamp;
+    });
+    std::string out = "{\"ok\":true,\"bans\":[";
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (i) out += ',';
+        out += "{\"source\":\"" + std::to_string(rows[i].first) + "\",\"timestamp\":" +
+            std::to_string(rows[i].second->timestamp) + ",\"post\":" + std::to_string(rows[i].second->post) +
+            ",\"note\":" + json_string(rows[i].second->note) + '}';
+    }
+    return out + "]}";
+}
+
+uint8_t FeedbackStore::supplement(std::string const &author, uint32_t id,
+                                  std::string const &text, std::string const &browserOwner,
+                                  std::string const &source) {
+    if (author.empty() && !valid_hex(browserOwner, 64)) return kFeedbackNeedAccount;
+    if (!writable) return kFeedbackStorageError;
+    const std::string normalized = canonical(text);
+    if (id == 0 || normalized.empty()) return kFeedbackInvalid;
+    auto found = std::find_if(entries.begin(), entries.end(), [id](auto const &entry) {
+        return entry.id == id;
+    });
+    if (found == entries.end()) return kFeedbackNotFound;
+    const uint64_t network = source.empty() ? 0 : source_key(source);
+    if (banned(network)) return kFeedbackBanned;
+    const bool guest_label = found->author.find("（游戏昵称）-") != std::string::npos
+        || found->author.rfind("游客-", 0) == 0;
+    bool owns = false;
+    if (!browserOwner.empty() && valid_hex(browserOwner, 64)) {
+        if (!found->browser_owner.empty())
+            owns = secret_matches(browserOwner, found->browser_owner);
+        else if (guest_label && network && found->source == network)
+            owns = true;
+    } else if (!author.empty()) {
+        owns = found->browser_owner.empty() && account_key(found->author) == account_key(author);
+    }
+    if (!owns) return kFeedbackNotOwner;
+    if (found->browser_owner.empty() && !browserOwner.empty() && valid_hex(browserOwner, 64))
+        found->browser_owner = browserOwner;
+    if (found->supplements.size() >= max_supplements) return kFeedbackQuota;
+    const auto now = now_ms();
+    if (!found->supplements.empty()) {
+        const auto &last = found->supplements.back();
+        if (canonical(last.text) == normalized) return kFeedbackDuplicate;
+        if (now < last.timestamp || now - last.timestamp < post_interval) return kFeedbackTooFast;
+    }
+    const auto oldHandled = std::exchange(found->handled, 0);
+    const auto oldResolved = std::exchange(found->resolved, 0);
+    found->supplements.push_back({now, text});
+    std::string data = serialize();
+    if (!write_atomic(backup, last_saved.empty() ? data : last_saved) || !write_atomic(file, data)) {
+        found->supplements.pop_back();
+        found->handled = oldHandled;
+        found->resolved = oldResolved;
+        return kFeedbackStorageError;
+    }
+    last_saved = std::move(data);
+    snapshot(now);
+    return kFeedbackPosted;
 }
 
 uint8_t FeedbackStore::set_resolved(std::string const &author, uint32_t id, uint8_t resolved) {
