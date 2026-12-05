@@ -6,6 +6,18 @@
 <meta http-equiv="Cache-Control" content="no-store">
 <!-- fb-prog-bottom -->
 <title>给作者留言 · Ashflor</title>
+<script>
+const firstFeedbackRequest = (() => {
+  const query = new URLSearchParams(location.search).get('post');
+  const id = /^\d+$/.test(query || '') ? Number(query) : 0;
+  const post = Number.isSafeInteger(id) && id > 0 && id < Number.MAX_SAFE_INTEGER ? id : null;
+  const path = '/api/feedback?' + (post ? 'before=' + (post + 1) : 'archiveSize=10&archivePage=0&archiveAnchor=0');
+  const result = fetch(path, {cache:'no-store', signal:AbortSignal.timeout(12000)})
+    .then(response => response.ok ? response.json() : null)
+    .catch(() => null);
+  return {path, post, result, consumed:false};
+})();
+</script>
 <link rel="icon" type="image/png" sizes="64x64" href="data:image/png;base64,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">
 <link rel="icon" type="image/svg+xml" sizes="any" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22%3E%3Cpath fill=%22%232f5a28%22 d=%22M14 4h36a12 12 0 0 1 12 12v24a12 12 0 0 1-12 12H34L14 63V52A12 12 0 0 1 2 40V16A12 12 0 0 1 14 4z%22/%3E%3Cpath fill=%22%2384ad57%22 d=%22M14 8h36a8 8 0 0 1 8 8v24a8 8 0 0 1-8 8H34L17.5 57V48H14a8 8 0 0 1-8-8V16a8 8 0 0 1 8-8z%22/%3E%3Cg fill=%22%23fffef7%22%3E%3Ccircle cx=%2232%22 cy=%2218.5%22 r=%226.5%22/%3E%3Ccircle cx=%2241.04%22 cy=%2225.06%22 r=%226.5%22/%3E%3Ccircle cx=%2237.58%22 cy=%2235.69%22 r=%226.5%22/%3E%3Ccircle cx=%2226.42%22 cy=%2235.69%22 r=%226.5%22/%3E%3Ccircle cx=%2222.96%22 cy=%2225.06%22 r=%226.5%22/%3E%3C/g%3E%3Ccircle cx=%2232%22 cy=%2228%22 r=%226%22 fill=%22%23f5c84b%22/%3E%3C/svg%3E">
 <style>
@@ -92,7 +104,7 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
     <strong>留言采纳奖励</strong>
     <p><b>留言被采纳，送 1 个随机 Apex 花瓣！</b> 活动开始时间为北京时间 <time datetime="2026-11-29T14:06:30+08:00">2026-11-29 14:06:30</time>。</p>
     <p>奖励到账后将在 AshFlor 一、二、三服广播。欢迎来留言提建议、反馈问题。奖池不含雷神之锤及其限时版。留言板每小时处理一次。</p>
-    <p>谢谢大家花时间分享游玩体验、指出问题，也谢谢你们提出的宝贵建议。你们的留言反馈使我们的游戏越来越好。</p>
+    <p>同一根因或同一修复只发一次。涉及多个帖子、花瓣、作者或区服时，仍按同一事项计奖。仅补标点、空格或不影响含义的错别字不计奖。</p>
     <p>2026 年 11 月 16 日 19:52（北京时间），一、二、三服已给维护时已有的每个玩家账号发放 10 个随机永久超凡花瓣，不含永久超凡锤子。请登录对应服查看背包。</p>
   </aside>
   <div class="layout">
@@ -125,6 +137,42 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
         <button type="button" id="board-clear" hidden>清除</button>
       </form>
       <div id="messages" class="messages-scroll" aria-live="polite"><p class="empty">正在加载留言……</p></div>
+      <script>
+      firstFeedbackRequest.result.then(data => {
+        const messages = document.getElementById('messages');
+        if (messages.hasAttribute('data-board-ready') || !data?.ok || !Array.isArray(data.entries)) return;
+        const post = firstFeedbackRequest.post;
+        const entries = post ? data.entries.filter(row => Number(row.id) === post) : data.entries.slice(0, 10);
+        if (!entries.length) return;
+        const cards = entries.map(row => {
+          const article = document.createElement('article');
+          article.className = 'message';
+          article.dataset.preview = '';
+          article.dataset.id = String(row.id);
+          const meta = document.createElement('div');
+          meta.className = 'meta';
+          const number = document.createElement('a');
+          number.className = 'feedback-number';
+          number.href = '/feedback.html?post=' + encodeURIComponent(row.id);
+          number.textContent = '#' + row.id;
+          const author = document.createElement('span');
+          author.className = 'author';
+          author.textContent = String(row.author || '匿名').replace(/（游戏昵称）-\d+$/, '').replace(/^游客-\d+$/, '游客');
+          const body = document.createElement('p');
+          body.textContent = String(row.text || '').replace(/^\[来自 https?:\/\/[^\]]+\](?:\r?\n|n)?/, '').replace(/^\[(?:建议|提问)\]\r?\n/, '');
+          meta.append(number, author);
+          article.append(meta, body);
+          if (row.reply) {
+            const reply = document.createElement('p');
+            reply.className = 'owner-reply';
+            reply.textContent = row.reply;
+            article.append(reply);
+          }
+          return article;
+        });
+        messages.replaceChildren(...cards);
+      });
+      </script>
       <nav class="board-pages" aria-label="留言分页">
         <button id="board-first" type="button">首页</button>
         <button id="newer" type="button" disabled>上一页</button>
@@ -140,10 +188,11 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
   <section class="panel progress-panel" aria-labelledby="progress-title">
     <div class="progress-head">
       <h2 id="progress-title">修复进度</h2>
-      <div class="progress-meta" id="progressMeta">正在同步…</div>
+      <div class="progress-meta" id="progressMeta"></div>
     </div>
     <div class="progress-stats" id="progressStats"></div>
-    <div id="progressBody"><p class="progress-empty">加载进度中…</p></div>
+    <button type="button" id="progress-load">加载修复进度</button>
+    <div id="progressBody"></div>
   </section>
   <footer>每次留言至少间隔 10 秒 · 每账号 10 分钟最多 10 条、每天最多 50 条（北京时间 00:00 重置） · 同一网络合计 10 分钟最多 12 条、每天最多 100 条 · 重复内容不会重复发布<br>留言自动备份至异地服务器<br><a href="https://qm.qq.com/q/E0OG9CLIg" target="_blank" rel="noopener noreferrer">加入 QQ 交流群 · 227990150</a></footer>
 </main>
@@ -241,13 +290,6 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
 <script>
 (() => {
   'use strict';
-  // Force named-tab reloads off stale layouts; keep ?from= across bust.
-  if (!/[?&]v=rewards12(?:&|$)/.test(location.search)) {
-    const params = new URLSearchParams(location.search);
-    params.set('v', 'rewards12');
-    location.replace('/feedback.html?' + params.toString() + location.hash);
-    return;
-  }
   const $ = id => document.getElementById(id);
   const input = $('message'), status = $('status'), send = $('send');
   const authDlg = $('auth-dialog'), authKey = $('auth-key');
@@ -4525,6 +4567,7 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
   }
 
   function render(entries, append) {
+    $('messages').dataset.boardReady = '';
     if (!Array.isArray(entries)) entries = [];
     if (!append) $('messages').replaceChildren();
     if (!entries.length && !append) {
@@ -4548,9 +4591,11 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
         + (handled ? ' handled' : '')
         + (resolved ? ' resolved' : '');
       item.dataset.id = String(e.id);
-      item.addEventListener('click', (ev) => {
+      item.addEventListener('click', async (ev) => {
         // Ignore clicks on buttons / interactive controls inside the card.
         if (ev.target.closest('button, a, input, textarea, select, label')) return;
+        if (lastProgressPayload === null) await loadProgress();
+        if (lastProgressPayload === null) return;
         const li = findProgressLi(body, item.dataset.id);
         if (!li) {
           notify('这条留言暂无对应的修复进度条目。', true);
@@ -4729,18 +4774,26 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
   let refreshingBoard = false;
   let boardReady = false;
   let linkedEntry = null;
-  async function fetchBoardPage(before, timeoutMillis = 12000) {
-    const response = await fetch('/api/feedback' + (before ? '?before=' + before : ''), {
-      cache: 'no-store', signal: AbortSignal.timeout(timeoutMillis)
-    });
+  async function requestBoardPage(path, timeoutMillis) {
+    if (!firstFeedbackRequest.consumed && path === firstFeedbackRequest.path) {
+      firstFeedbackRequest.consumed = true;
+      const data = await firstFeedbackRequest.result;
+      if (data) return data;
+    }
+    const response = await fetch(path, {cache:'no-store', signal:AbortSignal.timeout(timeoutMillis)});
     if (!response.ok) throw Error('http');
-    const data = await response.json();
+    return response.json();
+  }
+  async function fetchBoardPage(before, timeoutMillis = 12000) {
+    const data = await requestBoardPage('/api/feedback' + (before ? '?before=' + before : ''), timeoutMillis);
     if (!data.ok || !Array.isArray(data.entries)) throw Error('api');
     return data;
   }
 
-  let archiveView = null, archiveSupported = true;
+  let archiveView = null, archiveSupported = true, mineArchiveSupported = true;
   const plainBoard = () => !boardQuery && !mineOnly && !$('board-kind').value;
+  const canLoadMineArchive = () => mineArchiveSupported && mineOnly && !boardQuery &&
+    !$('board-kind').value && /^[0-9a-f]{64}$/.test(browserOwner);
   const boardTotal = () => archiveView?.total ?? boardRows.length;
   const lastBoardPage = () => Math.max(0, Math.ceil(boardTotal() / boardPageSize) - 1);
   const editingBoard = () => !!$('messages').querySelector('.supplement-editor, .reply-editor:not([hidden])');
@@ -4827,6 +4880,7 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
   async function loadArchive(page, fresh = false) {
     if (refreshingBoard) { if (fresh) refreshQueued = true; return; }
     if (editingBoard()) return;
+    const navigate = boardReady && (page !== boardPage || !fresh);
     const query = new URLSearchParams({
       archiveSize: String(boardPageSize),
       archivePage: page === Infinity ? '4294967295' : String(page),
@@ -4835,24 +4889,23 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
     refreshingBoard = busy = true;
     updateBoardControls();
     try {
-      const response = await fetch('/api/feedback?' + query, {
-        cache: 'no-store', signal: AbortSignal.timeout(12000)
-      });
-      if (!response.ok) throw Error('http');
-      const data = await response.json();
+      const data = await requestBoardPage('/api/feedback?' + query, 12000);
       if (!data.ok || !Array.isArray(data.entries)) throw Error('api');
       if (!Number.isSafeInteger(data.archiveTotal) || !Number.isSafeInteger(data.archivePage) ||
           !Number.isSafeInteger(data.archiveAnchor)) {
         archiveSupported = false;
         archiveView = null;
       } else if (plainBoard()) {
+        boardReady = true;
         archiveView = {total: data.archiveTotal, rows: data.entries, anchor: data.archiveAnchor};
+        recordBrowserPosts(data.entries);
         indexExactDuplicates(data.entries);
         renderBoardPage(data.archivePage);
-        scrollToMessages();
+        if (navigate) scrollToMessages();
       }
     } catch (_) {
       notify('留言加载失败，请点击刷新重试。', true);
+      if (!boardReady) $('messages').textContent = '留言加载失败，请点击刷新重试。';
     } finally {
       refreshingBoard = busy = false;
       updateBoardControls();
@@ -4861,13 +4914,72 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
     else if (!archiveSupported) load(fresh, page);
   }
 
+  function recordBrowserPosts(entries) {
+    let changed = false;
+    for (const row of entries) {
+      if (!mayOwn(row.id)) continue;
+      const fingerprint = ownFingerprint(row);
+      if (browserPosts.includes(fingerprint)) continue;
+      browserPosts.push(fingerprint);
+      changed = true;
+    }
+    if (changed) {
+      try { localStorage.setItem('ashflor-own-feedback-v1', JSON.stringify(browserPosts)); } catch (_) {}
+    }
+  }
+
+  async function loadMineArchive(page, fresh) {
+    if (refreshingBoard || editingBoard()) return;
+    refreshingBoard = busy = true;
+    updateBoardControls();
+    let legacy = false;
+    try {
+      const response = await fetch('/api/feedback', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, cache: 'no-store',
+        signal: AbortSignal.timeout(12000), body: JSON.stringify({
+          action: 'mine_page', ownerToken: browserOwner, page: page === Infinity ? -1 : page,
+          size: boardPageSize, anchor: fresh ? 0 : (archiveView?.mine ? archiveView.anchor : 0),
+          repliedOnly: Number($('board-replied').checked)
+        })
+      });
+      const data = await response.json();
+      if (response.status === 400 && data.msg === 'unknown action') {
+        mineArchiveSupported = false;
+        legacy = true;
+      } else if (!response.ok || !data.ok || !Array.isArray(data.entries) ||
+          !Number.isSafeInteger(data.archiveTotal) || !Number.isSafeInteger(data.archivePage) ||
+          !Number.isSafeInteger(data.archiveAnchor)) {
+        throw Error('mine archive');
+      } else {
+        archiveView = {mine: true, total: data.archiveTotal, rows: data.entries, anchor: data.archiveAnchor};
+        renderBoardPage(data.archivePage);
+        if (!data.archiveTotal && !editingBoard()) {
+          $('messages').firstElementChild.textContent = $('board-replied').checked
+            ? '此浏览器的留言还没有回复。可取消「仅看已回复」。'
+            : '没有找到此浏览器的留言。旧帖也可以在全部留言中按编号直达。';
+        }
+        scrollToMessages();
+      }
+    } catch (_) {
+      notify('我的留言加载失败，请点击刷新重试。', true);
+    } finally {
+      refreshingBoard = busy = false;
+      updateBoardControls();
+    }
+    if (legacy) return load(fresh, page);
+    if (refreshQueued) { refreshQueued = false; load(true); }
+  }
+
   async function load(forceNetwork, targetPage = boardPage) {
     const force = forceNetwork === true;
-    if (archiveView && plainBoard()) return loadArchive(targetPage, force);
+    if (canLoadMineArchive()) return loadMineArchive(targetPage, force);
+    if (archiveView?.mine) archiveView = null;
+    if (archiveSupported && plainBoard()) return loadArchive(targetPage, force);
     if (refreshingBoard) {
       if (force) refreshQueued = true;
       return;
     }
+    archiveView = null;
 
     const linkedId = exactBoardId();
     const exact = Number.isSafeInteger(linkedId);
@@ -4913,18 +5025,7 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
           }
           boardHistory.push(...data.entries);
           indexExactDuplicates(data.entries);
-          let ownershipChanged = false;
-          for (const row of data.entries) {
-            if (!mayOwn(row.id)) continue;
-            const fp = ownFingerprint(row);
-            if (!browserPosts.includes(fp)) {
-              browserPosts.push(fp);
-              ownershipChanged = true;
-            }
-          }
-          if (ownershipChanged) {
-            try { localStorage.setItem('ashflor-own-feedback-v1', JSON.stringify(browserPosts)); } catch (_) {}
-          }
+          recordBrowserPosts(data.entries);
           boardRows.push(...filterBoardRows(data.entries));
           boardCursor = data.next_before || 0;
           boardCacheComplete = !boardCursor;
@@ -4960,6 +5061,7 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
   function turnBoardPage(page) {
     if (!boardReady || editingBoard() || refreshingBoard) return;
     if (page < 0) return;
+    if (canLoadMineArchive()) { loadMineArchive(page, false); return; }
     if (archiveSupported && plainBoard() && (archiveView || page === Infinity)) {
       loadArchive(page);
       return;
@@ -5332,7 +5434,16 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
   let lastProgressPayload = null;
   let lastProgressMeta = '';
   let progressRequest = null;
-  async function loadProgress(retry = false) {
+  let progressLoad = null;
+  function loadProgress(retry = false) {
+    if (progressLoad && !retry) return progressLoad;
+    const pending = fetchProgress(retry);
+    progressLoad = pending;
+    void pending.finally(() => { if (progressLoad === pending) progressLoad = null; });
+    return pending;
+  }
+
+  async function fetchProgress(retry) {
     if (progressRequest) {
       if (!retry) return;
       progressRequest.abort();
@@ -5347,8 +5458,11 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
     resetIdleTimer();
     const body = $('progressBody');
     const meta = $('progressMeta');
+    const button = $('progress-load');
+    button.disabled = true;
+    if (lastProgressPayload === null) meta.textContent = '正在同步…';
     try {
-      const r = await fetch('/progress.json', { cache: 'no-store', signal: controller.signal });
+      const r = await fetch('/progress.json', { cache: 'no-cache', signal: controller.signal });
       if (!r.ok) throw new Error('http ' + r.status);
       resetIdleTimer();
       let payload;
@@ -5412,6 +5526,7 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
       renderProgress(data);
       lastProgressPayload = payload;
       lastProgressMeta = meta?.textContent ?? '';
+      button.hidden = true;
       if (boardReady && !busy) renderBoardPage(boardPage);
       if (/^[1-9]\d*$/.test(targetProgress || '')) {
         const item = findProgressLi('', targetProgress);
@@ -5428,12 +5543,17 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
       }
     } finally {
       clearTimeout(idleTimer);
-      if (progressRequest === controller) progressRequest = null;
+      if (progressRequest === controller) {
+        progressRequest = null;
+        button.disabled = false;
+        if (lastProgressPayload === null) button.hidden = false;
+      }
     }
   }
 
   function selectMine(value) {
     if (!boardReady && !boardHistory.length) return;
+    if (mineOnly !== value) archiveView = null;
     mineOnly = value;
     $('board-mine').setAttribute('aria-pressed', String(value));
     $('board-all').setAttribute('aria-pressed', String(!value));
@@ -5446,10 +5566,14 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
     load();
   }
   $('board-kind').onchange = () => { boardPage = 0; load(); };
-  $('board-replied').onchange = () => { boardPage = 0; load(); };
+  $('board-replied').onchange = () => { boardPage = 0; archiveView = null; load(); };
   $('board-all').onclick = () => selectMine(false);
   $('board-mine').onclick = () => selectMine(true);
-  $('refresh').onclick = () => { load(true); loadProgress(true); };
+  $('refresh').onclick = async () => {
+    await load(true);
+    if (lastProgressPayload !== null) loadProgress(true);
+  };
+  $('progress-load').onclick = () => loadProgress();
   $('newer').onclick = () => turnBoardPage(boardPage-1);
   $('older').onclick = () => turnBoardPage(boardPage+1);
   $('board-first').onclick = () => turnBoardPage(0);
@@ -5629,9 +5753,20 @@ dialog.reward-dialog::backdrop{background:rgba(30,40,28,.35)}
       syncAuthUi();
     }).catch(() => {}).finally(() => { authButton.disabled = inboxButton.disabled = false; });
   }
-  load(true);
-  loadProgress();
-  setInterval(loadProgress, 30000);
+  load(true).then(() => {
+    if (targetProgress) loadProgress();
+    if (typeof IntersectionObserver === 'function') {
+      const observer = new IntersectionObserver(([entry]) => {
+        if (!entry.isIntersecting) return;
+        observer.disconnect();
+        if (lastProgressPayload === null) loadProgress();
+      });
+      observer.observe($('progress-title'));
+    }
+  });
+  setInterval(() => {
+    if (lastProgressPayload !== null && !document.hidden) loadProgress();
+  }, 30000);
 })();
 </script>
 </html>

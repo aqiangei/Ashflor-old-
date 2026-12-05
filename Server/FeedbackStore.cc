@@ -14,6 +14,8 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <unordered_map>
@@ -23,6 +25,7 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <unistd.h>
+#include <zlib.h>
 #endif
 
 namespace {
@@ -64,7 +67,7 @@ bool writable = true;
 constexpr char file[] = "feedback.dat";
 constexpr char backup[] = "feedback.dat.bak";
 constexpr char salt_file[] = "feedback-salt.dat";
-constexpr size_t max_entries = 5000, max_supplements = 12;
+constexpr size_t max_private_entries = 5000, max_supplements = 12;
 constexpr uint64_t minute = 60000, day = 24 * 60 * minute;
 // Same wire value space as FeedbackResultCode; appended after kFeedbackNotFound.
 constexpr uint8_t kFeedbackBanned = 10;
@@ -117,6 +120,75 @@ bool write_atomic(char const *path, std::string const &data) {
     return true;
 #endif
 }
+
+constexpr size_t board_compression_threshold = 8 * 1024 * 1024;
+constexpr size_t snapshot_compression_threshold = 1024 * 1024;
+
+// Native zlib reads both the legacy text file and its gzip representation.
+// Keep an unreadable file distinct from an empty or absent store.
+std::optional<std::string> read_board_file(char const *path) {
+#ifdef WASM_SERVER
+    return read_file(path);
+#else
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        if (ec) return std::nullopt;
+        return std::string{};
+    }
+    gzFile in = gzopen(path, "rb");
+    if (!in) return std::nullopt;
+    std::string decoded;
+    char buffer[64 * 1024];
+    int count;
+    while ((count = gzread(in, buffer, sizeof buffer)) > 0)
+        decoded.append(buffer, static_cast<size_t>(count));
+    int error = Z_OK;
+    gzerror(in, &error);
+    const int close_error = gzclose(in);
+    if (count < 0 || (error != Z_OK && error != Z_STREAM_END) || close_error != Z_OK)
+        return std::nullopt;
+    return decoded;
+#endif
+}
+
+#ifndef WASM_SERVER
+std::optional<std::string> compress_board_file(std::string const &data) {
+    if (data.size() > std::numeric_limits<uInt>::max()) return std::nullopt;
+    z_stream stream{};
+    if (deflateInit2(&stream, Z_BEST_SPEED, Z_DEFLATED, MAX_WBITS + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+        return std::nullopt;
+    const uLong bound = deflateBound(&stream, static_cast<uLong>(data.size()));
+    if (bound > std::numeric_limits<uInt>::max()) {
+        deflateEnd(&stream);
+        return std::nullopt;
+    }
+    std::string compressed(bound, '\0');
+    // zlib declares this pointer mutable without ZLIB_CONST; deflate only reads it.
+    stream.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(data.data()));
+    stream.avail_in = static_cast<uInt>(data.size());
+    stream.next_out = reinterpret_cast<Bytef *>(compressed.data());
+    stream.avail_out = static_cast<uInt>(bound);
+    const int result = deflate(&stream, Z_FINISH);
+    const auto written = stream.total_out;
+    deflateEnd(&stream);
+    if (result != Z_STREAM_END || written >= data.size()) return std::nullopt;
+    compressed.resize(written);
+    return compressed;
+}
+#endif
+
+bool write_board_file(char const *path, std::string const &data,
+                      size_t threshold = board_compression_threshold) {
+#ifdef WASM_SERVER
+    (void)threshold;
+#else
+    if (data.size() >= threshold) {
+        if (const auto compressed = compress_board_file(data)) return write_atomic(path, *compressed);
+    }
+#endif
+    return write_atomic(path, data);
+}
+
 std::string canonical(std::string const &text) {
     if (text.empty() || text.size() > 960 || !UTF8Parser::is_valid_utf8(text)) return {};
     UTF8Parser parser(text);
@@ -233,7 +305,7 @@ bool quoted_record_open(std::string const &text) {
 }
 // std::quoted preserves literal newlines in text. Read a bounded logical record
 // before judging it corrupt, while keeping later rows recoverable on failure.
-bool parse(std::string const &raw, std::deque<Entry> &out, bool strict = false) {
+bool parse(std::string const &raw, std::deque<Entry> &out, bool private_chat = false) {
     out.clear();
     if (raw.empty()) return true;
     uint32_t previous = 0;
@@ -244,7 +316,7 @@ bool parse(std::string const &raw, std::deque<Entry> &out, bool strict = false) 
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
         Entry e{};
-        bool valid = parse_line(line, e, previous, strict);
+        bool valid = parse_line(line, e, previous, private_chat);
         if (!valid && quoted_record_open(line)) {
             auto const next_line = in.tellg();
             std::string record = line, continuation;
@@ -255,7 +327,7 @@ bool parse(std::string const &raw, std::deque<Entry> &out, bool strict = false) 
                 record += '\n';
                 record += continuation;
                 if (!quoted_record_open(record)) {
-                    valid = parse_line(record, e, previous, strict);
+                    valid = parse_line(record, e, previous, private_chat);
                     break;
                 }
             }
@@ -270,11 +342,11 @@ bool parse(std::string const &raw, std::deque<Entry> &out, bool strict = false) 
         }
         previous = e.id;
         out.push_back(std::move(e));
-        if (out.size() > max_entries) out.pop_front();
+        if (private_chat && out.size() > max_private_entries) out.pop_front();
     }
     if (bad) std::cerr << "[feedback] skipped " << bad << " corrupt line(s), kept " << out.size() << '\n';
     // Empty file is ok; totally unreadable non-empty file is not.
-    return bad == 0 || (!strict && (!out.empty() ||
+    return bad == 0 || (!private_chat && (!out.empty() ||
         raw.find_first_not_of(" \t\r\n") == std::string::npos));
 }
 std::string serialize(std::deque<Entry> const &rows = entries) {
@@ -304,7 +376,7 @@ void snapshot(uint64_t now) {
     try {
         std::filesystem::create_directories("backups");
         auto path = "backups/feedback-" + std::to_string(hour) + ".dat";
-        if (!write_atomic(path.c_str(), last_saved)) throw 0;
+        if (!write_board_file(path.c_str(), last_saved, snapshot_compression_threshold)) throw 0;
         std::vector<std::filesystem::path> files;
         for (auto const &entry : std::filesystem::directory_iterator("backups")) {
             auto name = entry.path().filename().string();
@@ -410,7 +482,7 @@ std::string append_private(Entry entry) {
     entry.id = private_entries.empty() ? 1 : private_entries.back().id + 1;
     const std::string previous = serialize(private_entries);
     private_entries.push_back(std::move(entry));
-    const bool full = private_entries.size() > max_entries;
+    const bool full = private_entries.size() > max_private_entries;
     Entry oldest;
     if (full) { oldest = std::move(private_entries.front()); private_entries.pop_front(); }
     if ((!previous.empty() && !write_atomic(private_backup, previous)) ||
@@ -482,15 +554,17 @@ void FeedbackStore::load() {
     load_bans();
     entries.clear(); attempts.clear(); global_attempts.clear(); next_id = 1;
     last_saved.clear(); writable = true; last_snapshot_hour = UINT64_MAX;
-    std::string primary = read_file(file), recovery = read_file(backup);
+    const auto primary = read_board_file(file);
+    const auto recovery = read_board_file(backup);
     std::deque<Entry> loaded;
-    if ((!primary.empty() && parse(primary, loaded)) || (primary.empty() && recovery.empty())) {
-        last_saved = primary; entries = std::move(loaded);
+    if (primary && ((!primary->empty() && parse(*primary, loaded)) ||
+                    (primary->empty() && recovery && recovery->empty()))) {
+        last_saved = *primary; entries = std::move(loaded);
     } else {
         loaded.clear();
-        if (!recovery.empty() && parse(recovery, loaded)) {
-            entries = std::move(loaded); last_saved = recovery;
-            writable = write_atomic(file, recovery);
+        if (recovery && !recovery->empty() && parse(*recovery, loaded)) {
+            entries = std::move(loaded); last_saved = *recovery;
+            writable = write_board_file(file, *recovery);
             std::cerr << "[feedback] recovered from backup\n";
         } else {
             writable = false;
@@ -513,7 +587,7 @@ void FeedbackStore::load() {
         writable &= write_atomic(salt_file, std::to_string(salt));
     }
     if (!last_saved.empty()) {
-        writable &= write_atomic(backup, last_saved);
+        writable &= write_board_file(backup, last_saved);
         snapshot(now_ms());
     }
 }
@@ -548,10 +622,10 @@ uint8_t FeedbackStore::post(std::string const &author, std::string const &text, 
     const uint64_t today_start = (now + 8 * 60 * minute) / day * day - 8 * 60 * minute;
     uint32_t user10 = 0, user_today = 0, ip10 = 0, ip_today = 0, all1 = 0, all60 = 0, all24 = 0, duplicates = 0;
     for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
-        bool same_user = account_key(it->author) == account, same_ip = it->source != 0 && it->source == network;
         uint64_t age = now >= it->timestamp ? now - it->timestamp : 0;
 
         if (age >= day) continue;
+        bool same_user = account_key(it->author) == account, same_ip = it->source != 0 && it->source == network;
         ++all24;
         if (age < minute) ++all1;
         if (age < 60 * minute) ++all60;
@@ -569,19 +643,33 @@ uint8_t FeedbackStore::post(std::string const &author, std::string const &text, 
     if (all1 >= 200 || all60 >= 3000 || all24 >= 20000) return kFeedbackBusy;
     entries.push_back({next_id, now, author, text, network});
     entries.back().browser_owner = browserOwner;
-    bool removed = entries.size() > max_entries;
-    Entry oldest;
-    if (removed) { oldest = std::move(entries.front()); entries.pop_front(); }
     std::string data = serialize();
-    if (!write_atomic(backup, last_saved.empty() ? data : last_saved) || !write_atomic(file, data)) {
+    if (!write_board_file(backup, last_saved.empty() ? data : last_saved) || !write_board_file(file, data)) {
         entries.pop_back();
-        if (removed) entries.push_front(std::move(oldest));
         return kFeedbackStorageError;
     }
     last_saved = std::move(data);
     id = next_id++;
     snapshot(now);
     return kFeedbackPosted;
+}
+
+static void append_public_entry(std::string &out, Entry const &entry) {
+    out += "{\"id\":" + std::to_string(entry.id) + ",\"timestamp\":" + std::to_string(entry.timestamp)
+        + ",\"author\":" + json_string(entry.author) + ",\"text\":" + json_string(entry.text)
+        + ",\"handled\":" + (entry.handled ? "1" : "0")
+        + ",\"resolved\":" + (entry.resolved ? "1" : "0")
+        + ",\"reply\":" + json_string(entry.reply)
+        + ",\"replyTimestamp\":" + std::to_string(entry.reply_timestamp);
+    out += ",\"supplements\":[";
+    bool first = true;
+    for (auto const &extra : entry.supplements) {
+        if (!first) out += ',';
+        first = false;
+        out += "{\"timestamp\":" + std::to_string(extra.timestamp) +
+               ",\"text\":" + json_string(extra.text) + '}';
+    }
+    out += "]}";
 }
 
 std::string FeedbackStore::page_json(uint32_t before, uint32_t archive_page,
@@ -605,21 +693,7 @@ std::string FeedbackStore::page_json(uint32_t before, uint32_t archive_page,
         if (!archive_size && before && i->id >= before) continue;
         if (n == (archive_size ? archive_size : 30u)) { more = true; break; }
         if (n++) out += ',';
-        out += "{\"id\":" + std::to_string(i->id) + ",\"timestamp\":" + std::to_string(i->timestamp)
-            + ",\"author\":" + json_string(i->author) + ",\"text\":" + json_string(i->text)
-            + ",\"handled\":" + (i->handled ? "1" : "0")
-            + ",\"resolved\":" + (i->resolved ? "1" : "0")
-            + ",\"reply\":" + json_string(i->reply)
-            + ",\"replyTimestamp\":" + std::to_string(i->reply_timestamp);
-        out += ",\"supplements\":[";
-        bool first = true;
-        for (auto const &extra : i->supplements) {
-            if (!first) out += ',';
-            first = false;
-            out += "{\"timestamp\":" + std::to_string(extra.timestamp) +
-                   ",\"text\":" + json_string(extra.text) + '}';
-        }
-        out += "]}";
+        append_public_entry(out, *i);
         last = i->id;
     }
     out += "],\"next_before\":" + std::to_string(more ? last : 0);
@@ -629,6 +703,33 @@ std::string FeedbackStore::page_json(uint32_t before, uint32_t archive_page,
             + ",\"archiveAnchor\":" + std::to_string(anchor);
     }
     return out + '}';
+}
+
+std::string FeedbackStore::mine_page_json(std::string const &owner, uint32_t page,
+                                            uint32_t size, uint32_t anchor, bool replied_only) {
+    if (!valid_hex(owner, 64)) return "{\"ok\":false}";
+    size = std::clamp(size, 1u, 30u);
+    if (!anchor && !entries.empty()) anchor = entries.back().id;
+    std::vector<Entry const*> matches;
+    for (auto i = entries.crbegin(); i != entries.crend(); ++i) {
+        if (i->id <= anchor && (!replied_only || !i->reply.empty()) &&
+            !i->browser_owner.empty() && secret_matches(owner, i->browser_owner)) {
+            matches.push_back(&*i);
+        }
+    }
+    const uint32_t count = static_cast<uint32_t>(matches.size());
+    page = std::min(page, count ? (count - 1) / size : 0);
+    const uint32_t begin = page * size;
+    const uint32_t end = std::min(count, begin + size);
+    std::string out = "{\"ok\":true,\"entries\":[";
+    for (uint32_t i = begin; i < end; ++i) {
+        if (i != begin) out += ',';
+        append_public_entry(out, *matches[i]);
+    }
+    out += "],\"archiveTotal\":" + std::to_string(count)
+        + ",\"archivePage\":" + std::to_string(page)
+        + ",\"archiveAnchor\":" + std::to_string(anchor) + '}';
+    return out;
 }
 
 std::string FeedbackStore::auth_json(std::string const &key) {
@@ -849,7 +950,7 @@ std::string FeedbackStore::set_handled_json(uint32_t id, uint8_t handled, std::s
     uint8_t prev = found->handled;
     found->handled = handled;
     std::string data = serialize();
-    if (!write_atomic(backup, last_saved.empty() ? data : last_saved) || !write_atomic(file, data)) {
+    if (!write_board_file(backup, last_saved.empty() ? data : last_saved) || !write_board_file(file, data)) {
         found->handled = prev;
         return "{\"ok\":false,\"msg\":\"保存失败\"}";
     }
@@ -870,7 +971,7 @@ std::string FeedbackStore::set_reply_json(uint32_t id, std::string const &text,
         std::string previous = std::exchange(it->reply, text);
         const uint64_t previous_timestamp = std::exchange(it->reply_timestamp, now_ms());
         std::string data = serialize();
-        if (!write_atomic(backup, last_saved.empty() ? data : last_saved) || !write_atomic(file, data)) {
+        if (!write_board_file(backup, last_saved.empty() ? data : last_saved) || !write_board_file(file, data)) {
             it->reply = std::move(previous);
             it->reply_timestamp = previous_timestamp;
             return "{\"ok\":false,\"msg\":\"保存失败\"}";
@@ -890,7 +991,7 @@ std::string FeedbackStore::delete_json(uint32_t id, std::string const &key) {
     auto previous = entries;
     entries.erase(it);
     std::string data = serialize();
-    if (!write_atomic(backup, last_saved.empty() ? data : last_saved) || !write_atomic(file, data)) {
+    if (!write_board_file(backup, last_saved.empty() ? data : last_saved) || !write_board_file(file, data)) {
         entries = std::move(previous);
         return "{\"ok\":false,\"msg\":\"保存失败\"}";
     }
@@ -927,7 +1028,7 @@ std::string FeedbackStore::ban_json(uint32_t id, bool purge, std::string const &
         }
         if (removed) {
             std::string data = serialize();
-            if (!write_atomic(backup, last_saved.empty() ? data : last_saved) || !write_atomic(file, data)) {
+            if (!write_board_file(backup, last_saved.empty() ? data : last_saved) || !write_board_file(file, data)) {
                 entries = std::move(previous);
                 return "{\"ok\":false,\"msg\":\"已拉黑，但删除留言时保存失败\"}";
             }
@@ -1008,7 +1109,7 @@ uint8_t FeedbackStore::supplement(std::string const &author, uint32_t id,
     const auto oldResolved = std::exchange(found->resolved, 0);
     found->supplements.push_back({now, text});
     std::string data = serialize();
-    if (!write_atomic(backup, last_saved.empty() ? data : last_saved) || !write_atomic(file, data)) {
+    if (!write_board_file(backup, last_saved.empty() ? data : last_saved) || !write_board_file(file, data)) {
         found->supplements.pop_back();
         found->handled = oldHandled;
         found->resolved = oldResolved;
@@ -1033,7 +1134,7 @@ uint8_t FeedbackStore::set_resolved(std::string const &author, uint32_t id, uint
     uint8_t prev = found->resolved;
     found->resolved = resolved;
     std::string data = serialize();
-    if (!write_atomic(backup, last_saved.empty() ? data : last_saved) || !write_atomic(file, data)) {
+    if (!write_board_file(backup, last_saved.empty() ? data : last_saved) || !write_board_file(file, data)) {
         found->resolved = prev;
         return kFeedbackStorageError;
     }
