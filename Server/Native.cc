@@ -389,7 +389,7 @@ uWS::App Server::server = uWS::App()
     auto body = std::make_shared<std::string>();
     auto done = std::make_shared<uint8_t>(0);
     res->onAborted([done]() { *done = 1; });
-    res->onData([res, body, done, source, session](std::string_view chunk, bool isLast) {
+    res->onData([res, body, done, source, session, same_origin](std::string_view chunk, bool isLast) {
         if (*done) return;
         body->append(chunk.data(), chunk.size());
         if (body->size() > 2048) {
@@ -402,6 +402,17 @@ uWS::App Server::server = uWS::App()
         std::string j = std::move(*body);
         std::string action = json_raw_field(j, "action");
         if (action.empty()) action = "set_handled";
+        if (action == "mine_page") {
+            if (!same_origin) {
+                send_json(res, 403, "{\"ok\":false}");
+                return;
+            }
+            send_json(res, 200, FeedbackStore::mine_page_json(
+                json_raw_field(j, "ownerToken"), static_cast<uint32_t>(json_int(j, "page", 0)),
+                static_cast<uint32_t>(json_int(j, "size", 30)),
+                static_cast<uint32_t>(json_int(j, "anchor", 0)), json_int(j, "repliedOnly", 0) != 0));
+            return;
+        }
         std::string key = json_raw_field(j, "key");
         const std::string session_key = FeedbackStore::operator_session_key(session);
         if (action == "operator_status") {

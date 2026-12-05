@@ -11,6 +11,8 @@ namespace FeedbackStore {
                  std::string const &browserOwner = {});
     std::string page_json(uint32_t before = 0, uint32_t archive_page = 0,
                           uint32_t archive_size = 0, uint32_t anchor = 0);
+    std::string mine_page_json(std::string const &owner, uint32_t page, uint32_t size,
+                               uint32_t anchor, bool replied_only);
     // Moderation: key must match hardcoded ops secret. Returns JSON {ok,msg,id,handled}.
     std::string set_handled_json(uint32_t id, uint8_t handled, std::string const &key);
     std::string set_reply_json(uint32_t id, std::string const &text, std::string const &key);
